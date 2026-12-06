@@ -282,3 +282,129 @@ func TestR2ClientEndToEndAndPrivateProxy(t *testing.T) {
 		t.Fatalf("expected object gone after DELETE, got (%+v, %v)", gone, err)
 	}
 }
+
+func TestSecurityRegressionsPolicyProxyHeadersRange416TTLAndPublicURL(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPut:
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("ETag", `"e1"`)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			if r.Header.Get("Range") == "bytes=999-" {
+				w.Header().Set("Content-Range", "bytes */11")
+				w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+				return
+			}
+			if r.URL.Path == "/media-private/docs/encoded.txt" {
+				w.Header().Set("Content-Type", "text/plain")
+				w.Header().Set("Content-Encoding", "br")
+				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("raw-brotli-bytes"))
+				return
+			}
+			w.WriteHeader(http.StatusForbidden)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := r2uploads.DefaultConfig()
+	cfg.Enabled = true
+	cfg.Endpoint = srv.URL
+	cfg.Bucket = "media"
+	cfg.PrivateBucket = "media-private"
+	cfg.AccessKeyID = "AKIDTEST"
+	cfg.SecretAccessKey = "SECRETTEST"
+	cfg.PublicBaseURL = "https://cdn.example.com"
+	cfg.AllowInsecureEndpoint = true
+	cfg.AllowedContentTypes = "image/png,image/svg+xml"
+	cfg.AllowActivePublicTypes = false
+
+	client, err := r2uploads.NewClient(cfg)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	ctx := context.Background()
+
+	// 1. PresignPut enforces AllowedContentTypes AND blocks active content types in public primary bucket.
+	if _, err := client.PresignPut("uploads/a.html", "text/html", 25, time.Minute); err == nil {
+		t.Fatal("expected text/html presign to be rejected")
+	}
+	if _, err := client.PresignPut("uploads/a.svg", "image/svg+xml", 25, time.Minute); err == nil {
+		t.Fatal("expected active image/svg+xml presign in public bucket to be rejected when AllowActivePublicTypes=false")
+	}
+	// Same active SVG is permitted in the dedicated private bucket when in AllowedContentTypes.
+	if _, err := client.PresignPutInBucket("media-private", "docs/a.svg", "image/svg+xml", 25, time.Minute); err != nil {
+		t.Fatalf("expected private bucket SVG presign to succeed: %v", err)
+	}
+	// PutObject blocks active XML/HTML types in public primary bucket.
+	if _, err := client.PutObject(ctx, "uploads/xss.xml", []byte("<x/>"), "application/xml", ""); err == nil {
+		t.Fatal("expected active application/xml upload to public bucket to be rejected")
+	}
+	if !r2uploads.IsActiveContentType("application/xml") || !r2uploads.IsActiveContentType("text/xml") {
+		t.Fatal("expected XML types to be classified as active")
+	}
+
+	// 2. Explicit presign TTL must be capped to MaxPresignPutTTLSeconds / MaxPresignGetTTLSeconds.
+	pPut, err := client.PresignPut("uploads/ok.png", "image/png", 10, 7*24*time.Hour)
+	if err != nil {
+		t.Fatalf("PresignPut clamped ttl: %v", err)
+	}
+	if !strings.Contains(pPut.URL, "X-Amz-Expires=3600") {
+		t.Fatalf("expected PUT presign TTL clamped to 3600s, got URL: %s", pPut.URL)
+	}
+	pGet, err := client.PresignGet("uploads/ok.png", "", 7*24*time.Hour)
+	if err != nil {
+		t.Fatalf("PresignGet clamped ttl: %v", err)
+	}
+	if !strings.Contains(pGet.URL, "X-Amz-Expires=86400") {
+		t.Fatalf("expected GET presign TTL clamped to 86400s, got URL: %s", pGet.URL)
+	}
+
+	// 3. PutObjectInBucket into private bucket must NOT return the primary bucket's PublicURL.
+	privRes, err := client.PutObjectInBucket(ctx, "media-private", "docs/secret.txt", []byte("secret"), "text/plain", "")
+	if err != nil {
+		t.Fatalf("PutObjectInBucket private: %v", err)
+	}
+	if privRes.PublicURL != "" {
+		t.Fatalf("private bucket upload leaked PublicURL: %q", privRes.PublicURL)
+	}
+
+	// 4. StreamPrivateProxy enforces private Cache-Control (ignoring upstream public), adds sandbox CSP, and preserves Content-Encoding.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "http://localhost/private/docs/encoded.txt", nil)
+	if err := client.StreamPrivateProxy(ctx, rec, req, "docs/encoded.txt", r2uploads.ProxyOptions{}); err != nil {
+		t.Fatalf("StreamPrivateProxy encoded: %v", err)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "private, max-age=3600" {
+		t.Fatalf("Cache-Control = %q, want private, max-age=3600", got)
+	}
+	if got := rec.Header().Get("Content-Security-Policy"); got != "sandbox" {
+		t.Fatalf("Content-Security-Policy = %q, want sandbox", got)
+	}
+	if got := rec.Header().Get("Content-Encoding"); got != "br" {
+		t.Fatalf("Content-Encoding = %q, want br", got)
+	}
+
+	// 5. Upstream 416 Range Not Satisfiable passes through with Content-Range instead of 502.
+	rec416 := httptest.NewRecorder()
+	req416 := httptest.NewRequest(http.MethodGet, "http://localhost/private/docs/encoded.txt", nil)
+	req416.Header.Set("Range", "bytes=999-")
+	if err := client.StreamPrivateProxy(ctx, rec416, req416, "docs/encoded.txt", r2uploads.ProxyOptions{}); err != nil {
+		t.Fatalf("StreamPrivateProxy 416: %v", err)
+	}
+	if rec416.Code != http.StatusRequestedRangeNotSatisfiable || rec416.Header().Get("Content-Range") != "bytes */11" {
+		t.Fatalf("expected 416 with Content-Range bytes */11, got code=%d hdr=%v", rec416.Code, rec416.Header())
+	}
+
+	// 6. Upstream 403 maps to generic 502 Bad Gateway response without leaking upstream HTTP status to clients.
+	rec502 := httptest.NewRecorder()
+	req502 := httptest.NewRequest(http.MethodGet, "http://localhost/private/docs/forbidden.txt", nil)
+	_ = client.StreamPrivateProxy(ctx, rec502, req502, "docs/forbidden.txt", r2uploads.ProxyOptions{})
+	if rec502.Code != http.StatusBadGateway || strings.Contains(rec502.Body.String(), "403") {
+		t.Fatalf("expected generic 502 without leaking 403, got code=%d body=%q", rec502.Code, rec502.Body.String())
+	}
+}

@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -56,15 +58,16 @@ type PutObjectResult struct {
 // ObjectStream wraps a live streaming GET response from R2/S3.
 // Callers must close Body.
 type ObjectStream struct {
-	StatusCode    int
-	ContentType   string
-	ContentLength int64
-	ETag          string
-	LastModified  string
-	CacheControl  string
-	ContentRange  string
-	AcceptRanges  string
-	Body          io.ReadCloser
+	StatusCode      int
+	ContentType     string
+	ContentEncoding string
+	ContentLength   int64
+	ETag            string
+	LastModified    string
+	CacheControl    string
+	ContentRange    string
+	AcceptRanges    string
+	Body            io.ReadCloser
 }
 
 // ProxyOptions configures StreamPrivateProxy / ServePrivate responses.
@@ -100,8 +103,21 @@ func NewClient(cfg Config) (*Client, error) {
 	}
 	hc := cfg.HTTPClient
 	if hc == nil {
+		var tr *http.Transport
+		if base, ok := http.DefaultTransport.(*http.Transport); ok {
+			tr = base.Clone()
+		} else {
+			tr = &http.Transport{}
+		}
+		tr.DialContext = (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext
+		tr.TLSHandshakeTimeout = 10 * time.Second
+		tr.ResponseHeaderTimeout = 30 * time.Second
+		tr.DisableCompression = true
 		hc = &http.Client{
-			Timeout: 30 * time.Second,
+			Transport: tr,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
@@ -193,9 +209,13 @@ func (c *Client) PresignPut(key, contentType string, contentLength uint64, ttl t
 }
 
 // PresignPutInBucket signs a presigned PUT URL against bucket after validating
-// size limits and active-content-type policy.
+// size limits, configured MIME allowlist, and public active-content-type policy.
 func (c *Client) PresignPutInBucket(bucket, key, contentType string, contentLength uint64, ttl time.Duration) (*SignedPresignedURL, error) {
 	if err := c.ensureReady(); err != nil {
+		return nil, err
+	}
+	validBucket, err := validateBucketName(bucket, "bucket")
+	if err != nil {
 		return nil, err
 	}
 	if contentLength == 0 {
@@ -204,10 +224,19 @@ func (c *Client) PresignPutInBucket(bucket, key, contentType string, contentLeng
 	if contentLength > c.cfg.MaxFileBytes {
 		return nil, Error{Code: http.StatusRequestEntityTooLarge, Message: fmt.Sprintf("file size %d exceeds maximum %d bytes", contentLength, c.cfg.MaxFileBytes)}
 	}
+	ct := baseMediaType(contentType)
+	if ct == "" || !slices.Contains(c.cfg.AllowedMIMETypes(), ct) {
+		return nil, Error{Code: http.StatusUnsupportedMediaType, Message: fmt.Sprintf("content_type %q is not allowed", contentType)}
+	}
+	if err := c.checkPublicActiveContentType(validBucket, ct); err != nil {
+		return nil, err
+	}
 	if ttl <= 0 {
 		ttl = c.cfg.EffectivePutTTL()
+	} else if maxTTL := time.Duration(MaxPresignPutTTLSeconds) * time.Second; ttl > maxTTL {
+		ttl = maxTTL
 	}
-	return SignPresignedPutAt(c.cfg, bucket, key, contentType, contentLength, ttl, time.Now().UTC())
+	return SignPresignedPutAt(c.cfg, validBucket, key, contentType, contentLength, ttl, time.Now().UTC())
 }
 
 // PresignGet signs a presigned GET URL against the primary bucket.
@@ -226,6 +255,8 @@ func (c *Client) PresignGetInBucket(bucket, key, responseContentDisposition stri
 	}
 	if ttl <= 0 {
 		ttl = c.cfg.EffectiveGetTTL()
+	} else if maxTTL := time.Duration(MaxPresignGetTTLSeconds) * time.Second; ttl > maxTTL {
+		ttl = maxTTL
 	}
 	return SignPresignedGetAt(c.cfg, bucket, key, responseContentDisposition, ttl, time.Now().UTC())
 }
@@ -331,6 +362,13 @@ func (c *Client) PutObjectInBucket(ctx context.Context, bucket, key string, body
 	if err := c.ensureReady(); err != nil {
 		return nil, err
 	}
+	validBucket, err := validateBucketName(bucket, "bucket")
+	if err != nil {
+		return nil, err
+	}
+	if err := c.checkPublicActiveContentType(validBucket, contentType); err != nil {
+		return nil, err
+	}
 	sizeBytes := uint64(len(body))
 	if sizeBytes > c.cfg.MaxFileBytes {
 		return nil, Error{
@@ -339,7 +377,7 @@ func (c *Client) PutObjectInBucket(ctx context.Context, bucket, key string, body
 		}
 	}
 
-	signed, err := SignHeaderPutAt(c.cfg, bucket, key, body, contentType, cacheControl, time.Now().UTC())
+	signed, err := SignHeaderPutAt(c.cfg, validBucket, key, body, contentType, cacheControl, time.Now().UTC())
 	if err != nil {
 		return nil, err
 	}
@@ -371,13 +409,18 @@ func (c *Client) PutObjectInBucket(ctx context.Context, bucket, key string, body
 		return nil, Error{Code: http.StatusBadGateway, Message: fmt.Sprintf("R2 PUT failed with HTTP %d", resp.StatusCode)}
 	}
 
+	var publicURL string
+	if primary, err := c.cfg.ValidatedBucket(); err == nil && validBucket == primary {
+		publicURL = c.PublicURL(key)
+	}
+
 	return &PutObjectResult{
-		Bucket:      bucket,
+		Bucket:      validBucket,
 		Key:         key,
 		ContentType: signed.ContentType,
 		SizeBytes:   sizeBytes,
 		ETag:        strings.TrimSpace(resp.Header.Get("ETag")),
-		PublicURL:   c.PublicURL(key),
+		PublicURL:   publicURL,
 	}, nil
 }
 
@@ -457,35 +500,46 @@ func (c *Client) GetObject(ctx context.Context, bucket, key, rangeHeader, ifNone
 		resp.Body.Close()
 		return nil, ErrObjectNotFound
 	}
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusNotModified {
+	if resp.StatusCode != http.StatusOK &&
+		resp.StatusCode != http.StatusPartialContent &&
+		resp.StatusCode != http.StatusNotModified &&
+		resp.StatusCode != http.StatusRequestedRangeNotSatisfiable {
 		resp.Body.Close()
 		return nil, Error{Code: http.StatusBadGateway, Message: fmt.Sprintf("R2 GET failed with HTTP %d", resp.StatusCode)}
 	}
 
 	return &ObjectStream{
-		StatusCode:    resp.StatusCode,
-		ContentType:   resp.Header.Get("Content-Type"),
-		ContentLength: resp.ContentLength,
-		ETag:          resp.Header.Get("ETag"),
-		LastModified:  resp.Header.Get("Last-Modified"),
-		CacheControl:  resp.Header.Get("Cache-Control"),
-		ContentRange:  resp.Header.Get("Content-Range"),
-		AcceptRanges:  resp.Header.Get("Accept-Ranges"),
-		Body:          resp.Body,
+		StatusCode:      resp.StatusCode,
+		ContentType:     resp.Header.Get("Content-Type"),
+		ContentEncoding: resp.Header.Get("Content-Encoding"),
+		ContentLength:   resp.ContentLength,
+		ETag:            resp.Header.Get("ETag"),
+		LastModified:    resp.Header.Get("Last-Modified"),
+		CacheControl:    resp.Header.Get("Cache-Control"),
+		ContentRange:    resp.Header.Get("Content-Range"),
+		AcceptRanges:    resp.Header.Get("Accept-Ranges"),
+		Body:            resp.Body,
 	}, nil
 }
 
 // StreamPrivateProxy streams a private object directly from R2/S3 to w without
-// buffering the object in memory, preserving Range, 304 Not Modified, ETag, and
-// safe security headers (`X-Content-Type-Options: nosniff`).
+// buffering the object in memory, preserving Range, 304 Not Modified, 416 Range Not
+// Satisfiable, ETag, and safe security headers (`X-Content-Type-Options: nosniff`,
+// `Content-Security-Policy: sandbox`).
 func (c *Client) StreamPrivateProxy(ctx context.Context, w http.ResponseWriter, r *http.Request, key string, opts ProxyOptions) error {
 	bucket := strings.TrimSpace(opts.Bucket)
 	if bucket == "" {
-		if pb, err := c.cfg.ValidatedPrivateBucket(); err == nil && pb != "" {
-			bucket = pb
-		} else if b, err := c.cfg.ValidatedBucket(); err == nil {
-			bucket = b
+		resolved, err := c.ResolveBucket(VisibilityPrivate)
+		if err != nil {
+			var r2err Error
+			if errors.As(err, &r2err) {
+				http.Error(w, r2err.Message, r2err.Code)
+			} else {
+				http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+			}
+			return err
 		}
+		bucket = resolved
 	}
 
 	stream, err := c.GetObject(ctx, bucket, key, r.Header.Get("Range"), r.Header.Get("If-None-Match"))
@@ -496,7 +550,11 @@ func (c *Client) StreamPrivateProxy(ctx context.Context, w http.ResponseWriter, 
 		}
 		var r2err Error
 		if errors.As(err, &r2err) {
-			http.Error(w, r2err.Message, r2err.Code)
+			if r2err.Code == http.StatusBadGateway {
+				http.Error(w, "Bad Gateway", http.StatusBadGateway)
+			} else {
+				http.Error(w, r2err.Message, r2err.Code)
+			}
 			return err
 		}
 		http.Error(w, "Bad Gateway", http.StatusBadGateway)
@@ -506,8 +564,21 @@ func (c *Client) StreamPrivateProxy(ctx context.Context, w http.ResponseWriter, 
 
 	h := w.Header()
 	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Content-Security-Policy", "sandbox")
+
+	if stream.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+		if stream.ContentRange != "" {
+			h.Set("Content-Range", stream.ContentRange)
+		}
+		w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+		return nil
+	}
+
 	if stream.ContentType != "" {
 		h.Set("Content-Type", stream.ContentType)
+	}
+	if stream.ContentEncoding != "" {
+		h.Set("Content-Encoding", stream.ContentEncoding)
 	}
 	if stream.ETag != "" {
 		h.Set("ETag", stream.ETag)
@@ -523,9 +594,8 @@ func (c *Client) StreamPrivateProxy(ctx context.Context, w http.ResponseWriter, 
 	}
 	if opts.CacheControl != "" {
 		h.Set("Cache-Control", opts.CacheControl)
-	} else if stream.CacheControl != "" {
-		h.Set("Cache-Control", stream.CacheControl)
 	} else {
+		// Never inherit upstream public Cache-Control metadata on authenticated private proxy routes.
 		h.Set("Cache-Control", "private, max-age=3600")
 	}
 
@@ -560,6 +630,25 @@ func (c *Client) ensureReady() error {
 		return ErrDisabled
 	}
 	return c.cfg.ValidateReady()
+}
+
+func (c *Client) checkPublicActiveContentType(bucket, contentType string) error {
+	if c.cfg.AllowActivePublicTypes || !IsActiveContentType(contentType) {
+		return nil
+	}
+	primary, err := c.cfg.ValidatedBucket()
+	if err != nil {
+		return err
+	}
+	privateBucket, _ := c.cfg.ValidatedPrivateBucket()
+	// Primary bucket is treated as public unless explicitly distinct private bucket is targeted.
+	if bucket == primary && (privateBucket == "" || bucket != privateBucket) {
+		return Error{
+			Code:    http.StatusUnsupportedMediaType,
+			Message: fmt.Sprintf("active content_type %q is not allowed in the public bucket", contentType),
+		}
+	}
+	return nil
 }
 
 func applyEmptyBodySigHeaders(req *http.Request, signed *SignedHeaderRequest) {

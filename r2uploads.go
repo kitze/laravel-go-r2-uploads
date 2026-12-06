@@ -209,6 +209,10 @@ func IsActiveContentType(mime string) bool {
 	case "image/svg+xml",
 		"text/html",
 		"application/xhtml+xml",
+		"application/xml",
+		"text/xml",
+		"text/xsl",
+		"application/xslt+xml",
 		"text/javascript",
 		"application/javascript",
 		"application/x-javascript",
@@ -315,7 +319,8 @@ func validateBaseURL(raw string, allowInsecure bool, name string, requireOriginO
 	if requireOriginOnly && parsed.Path != "" && parsed.Path != "/" {
 		return nil, fmt.Errorf("r2uploads: %s must be origin-only without a path prefix", name)
 	}
-	switch strings.ToLower(parsed.Scheme) {
+	parsed.Scheme = strings.ToLower(parsed.Scheme)
+	switch parsed.Scheme {
 	case "https":
 		return parsed, nil
 	case "http":
