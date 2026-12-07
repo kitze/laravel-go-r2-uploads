@@ -173,17 +173,17 @@ func TestR2ClientEndToEndAndPrivateProxy(t *testing.T) {
 	defer srv.Close()
 
 	env := config.NewEnv(map[string]string{
-		"APP_ENV":                          "testing",
-		"APP_KEY":                          "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-		"SESSION_DRIVER":                   "memory",
-		"CACHE_STORE":                      "memory",
-		"R2_UPLOADS_ENABLED":               "true",
-		"R2_UPLOADS_ENDPOINT":              srv.URL,
-		"R2_UPLOADS_BUCKET":                "media",
-		"R2_UPLOADS_PRIVATE_BUCKET":        "media-private",
-		"R2_UPLOADS_ACCESS_KEY_ID":         "AKIDTEST",
-		"R2_UPLOADS_SECRET_ACCESS_KEY":     "SECRETTEST",
-		"R2_UPLOADS_PUBLIC_BASE_URL":       "https://cdn.example.com",
+		"APP_ENV":                            "testing",
+		"APP_KEY":                            "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		"SESSION_DRIVER":                     "memory",
+		"CACHE_STORE":                        "memory",
+		"R2_UPLOADS_ENABLED":                 "true",
+		"R2_UPLOADS_ENDPOINT":                srv.URL,
+		"R2_UPLOADS_BUCKET":                  "media",
+		"R2_UPLOADS_PRIVATE_BUCKET":          "media-private",
+		"R2_UPLOADS_ACCESS_KEY_ID":           "AKIDTEST",
+		"R2_UPLOADS_SECRET_ACCESS_KEY":       "SECRETTEST",
+		"R2_UPLOADS_PUBLIC_BASE_URL":         "https://cdn.example.com",
 		"R2_UPLOADS_ALLOW_INSECURE_ENDPOINT": "true",
 	})
 

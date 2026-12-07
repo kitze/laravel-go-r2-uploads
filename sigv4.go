@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
@@ -54,6 +55,19 @@ func (s SignedHeaderRequest) String() string {
 	return fmt.Sprintf("SignedHeaderRequest{URL:%q, Host:%q, AmzDate:%q, Authorization:[REDACTED]}", RedactPresignedURL(s.URL), s.Host, s.AmzDate)
 }
 
+// ApplyHeaders sets all SigV4 authorization headers onto req.
+func (s *SignedHeaderRequest) ApplyHeaders(req *http.Request) {
+	if s == nil || req == nil {
+		return
+	}
+	req.Header.Set("X-Amz-Date", s.AmzDate)
+	req.Header.Set("X-Amz-Content-Sha256", s.ContentSHA256)
+	req.Header.Set("Authorization", s.Authorization)
+	if s.SecurityToken != "" {
+		req.Header.Set("X-Amz-Security-Token", s.SecurityToken)
+	}
+}
+
 // SignedPutRequest holds header-based SigV4 values for a server-side PUT upload.
 type SignedPutRequest struct {
 	URL              string
@@ -72,6 +86,89 @@ type SignedPutRequest struct {
 // String redacts authorization and signature.
 func (s SignedPutRequest) String() string {
 	return fmt.Sprintf("SignedPutRequest{URL:%q, Host:%q, ContentType:%q, Authorization:[REDACTED]}", RedactPresignedURL(s.URL), s.Host, s.ContentType)
+}
+
+// ApplyHeaders sets all SigV4 PUT authorization and content headers onto req.
+func (s *SignedPutRequest) ApplyHeaders(req *http.Request) {
+	if s == nil || req == nil {
+		return
+	}
+	req.Header.Set("Content-Type", s.ContentType)
+	req.Header.Set("X-Amz-Date", s.AmzDate)
+	req.Header.Set("X-Amz-Content-Sha256", s.ContentSHA256)
+	req.Header.Set("Authorization", s.Authorization)
+	if s.CacheControl != "" {
+		req.Header.Set("Cache-Control", s.CacheControl)
+	}
+	if s.SecurityToken != "" {
+		req.Header.Set("X-Amz-Security-Token", s.SecurityToken)
+	}
+}
+
+// PresignGetOptions configures optional signed query-string overrides for presigned GET URLs.
+type PresignGetOptions struct {
+	// Bucket overrides the default primary bucket when non-empty.
+	Bucket string
+	// Filename builds a sanitized RFC 6266 attachment response-content-disposition
+	// (`attachment; filename="..."`, plus `filename*=UTF-8''...` for non-ASCII names).
+	// Ignored when ResponseContentDisposition is explicitly provided.
+	Filename string
+	// ResponseContentDisposition sets an explicit response-content-disposition query value
+	// (e.g. `inline` or `attachment; filename="report.pdf"`). Takes precedence over Filename.
+	ResponseContentDisposition string
+	// ResponseContentType optionally sets the signed response-content-type query override.
+	ResponseContentType string
+	// TTL overrides the default presigned GET TTL.
+	TTL time.Duration
+}
+
+// FormatAttachmentDisposition builds a safe RFC 6266 Content-Disposition header
+// value (`attachment; filename="..."`, plus `filename*=UTF-8”...` when filename
+// contains non-ASCII characters) after stripping directory components, quotes,
+// backslashes, semicolons, and control characters.
+func FormatAttachmentDisposition(filename string) (string, error) {
+	name := strings.TrimSpace(filename)
+	if idx := strings.LastIndexAny(name, `/\`); idx >= 0 {
+		name = name[idx+1:]
+	}
+	var cleaned strings.Builder
+	cleaned.Grow(len(name))
+	hasNonASCII := false
+	for _, r := range name {
+		if r < 0x20 || r == 0x7F || r == '"' || r == '\\' || r == ';' {
+			continue
+		}
+		if r > 0x7E {
+			hasNonASCII = true
+		}
+		cleaned.WriteRune(r)
+	}
+	safe := strings.TrimSpace(cleaned.String())
+	if safe == "" || safe == "." || safe == ".." {
+		return "", fmt.Errorf("r2uploads: filename must contain at least one valid filename character")
+	}
+	if !hasNonASCII {
+		return fmt.Sprintf(`attachment; filename="%s"`, safe), nil
+	}
+
+	var asciiFallback strings.Builder
+	asciiFallback.Grow(len(safe))
+	hasMeaningfulASCII := false
+	for _, r := range safe {
+		if r >= 0x20 && r <= 0x7E {
+			asciiFallback.WriteRune(r)
+			if r != ' ' && r != '_' && r != '.' {
+				hasMeaningfulASCII = true
+			}
+		} else {
+			asciiFallback.WriteByte('_')
+		}
+	}
+	fallback := strings.TrimSpace(asciiFallback.String())
+	if fallback == "" || fallback == "." || fallback == ".." || !hasMeaningfulASCII {
+		fallback = "download"
+	}
+	return fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, fallback, URIEncode(safe, true)), nil
 }
 
 // RedactPresignedURL strips the query string from a presigned URL.
@@ -161,6 +258,21 @@ func canonicalPathStyleURI(endpoint *url.URL, bucket, key string) string {
 	return "/" + strings.Join(segs, "/")
 }
 
+func canonicalVirtualHostURI(key string) string {
+	segs := strings.Split(key, "/")
+	for i, s := range segs {
+		segs[i] = URIEncode(s, true)
+	}
+	return "/" + strings.Join(segs, "/")
+}
+
+func canonicalURIForTarget(endpoint *url.URL, virtualHost bool, bucket, key string) string {
+	if virtualHost {
+		return canonicalVirtualHostURI(key)
+	}
+	return canonicalPathStyleURI(endpoint, bucket, key)
+}
+
 func hostHeaderForURL(endpoint *url.URL) string {
 	host := strings.ToLower(endpoint.Hostname())
 	port := endpoint.Port()
@@ -181,13 +293,55 @@ func hostHeaderForURL(endpoint *url.URL) string {
 // SignPresignedPutAt deterministically signs an AWS SigV4 presigned PUT URL
 // bound to content-length, content-type, and host.
 func SignPresignedPutAt(cfg Config, bucket, key, contentType string, contentLength uint64, ttl time.Duration, now time.Time) (*SignedPresignedURL, error) {
-	return signPresignedQueryAt(cfg, bucket, "PUT", key, contentType, contentLength, "", ttl, now)
+	return signPresignedQueryAt(cfg, bucket, "PUT", key, contentType, contentLength, "", "", ttl, now)
+}
+
+// SignPresignedPut signs an AWS SigV4 presigned PUT URL at the current UTC time.
+func SignPresignedPut(cfg Config, bucket, key, contentType string, contentLength uint64, ttl time.Duration) (*SignedPresignedURL, error) {
+	return SignPresignedPutAt(cfg, bucket, key, contentType, contentLength, ttl, time.Now().UTC())
 }
 
 // SignPresignedGetAt deterministically signs an AWS SigV4 presigned GET URL
 // with an optional signed response-content-disposition query override.
 func SignPresignedGetAt(cfg Config, bucket, key, responseContentDisposition string, ttl time.Duration, now time.Time) (*SignedPresignedURL, error) {
-	return signPresignedQueryAt(cfg, bucket, "GET", key, "", 0, responseContentDisposition, ttl, now)
+	return signPresignedQueryAt(cfg, bucket, "GET", key, "", 0, responseContentDisposition, "", ttl, now)
+}
+
+// SignPresignedGet signs an AWS SigV4 presigned GET URL at the current UTC time.
+func SignPresignedGet(cfg Config, bucket, key, responseContentDisposition string, ttl time.Duration) (*SignedPresignedURL, error) {
+	return SignPresignedGetAt(cfg, bucket, key, responseContentDisposition, ttl, time.Now().UTC())
+}
+
+// SignPresignedGetWithFilenameAt deterministically signs an AWS SigV4 presigned GET URL
+// with a sanitized `response-content-disposition=attachment; filename="..."` query override
+// when filename is non-empty.
+func SignPresignedGetWithFilenameAt(cfg Config, bucket, key, filename string, ttl time.Duration, now time.Time) (*SignedPresignedURL, error) {
+	return SignPresignedGetWithOptionsAt(cfg, bucket, key, PresignGetOptions{
+		Filename: filename,
+		TTL:      ttl,
+	}, now)
+}
+
+// SignPresignedGetWithFilename signs a presigned GET URL with a download filename at the current UTC time.
+func SignPresignedGetWithFilename(cfg Config, bucket, key, filename string, ttl time.Duration) (*SignedPresignedURL, error) {
+	return SignPresignedGetWithFilenameAt(cfg, bucket, key, filename, ttl, time.Now().UTC())
+}
+
+// SignPresignedGetWithOptionsAt deterministically signs an AWS SigV4 presigned GET URL
+// with optional response-content-disposition (or Filename) and response-content-type overrides.
+func SignPresignedGetWithOptionsAt(cfg Config, bucket, key string, opts PresignGetOptions, now time.Time) (*SignedPresignedURL, error) {
+	if strings.TrimSpace(bucket) == "" {
+		bucket = opts.Bucket
+	}
+	disp := strings.TrimSpace(opts.ResponseContentDisposition)
+	if disp == "" && strings.TrimSpace(opts.Filename) != "" {
+		var err error
+		disp, err = FormatAttachmentDisposition(opts.Filename)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return signPresignedQueryAt(cfg, bucket, "GET", key, "", 0, disp, opts.ResponseContentType, opts.TTL, now)
 }
 
 func signPresignedQueryAt(
@@ -195,6 +349,7 @@ func signPresignedQueryAt(
 	bucket, method, key, contentType string,
 	contentLength uint64,
 	responseContentDisposition string,
+	responseContentType string,
 	ttl time.Duration,
 	now time.Time,
 ) (*SignedPresignedURL, error) {
@@ -216,11 +371,11 @@ func signPresignedQueryAt(
 		return nil, fmt.Errorf("r2uploads: presign TTL must be between 1 and %d seconds", MaxSigV4ExpiresSeconds)
 	}
 
-	endpoint, err := cfg.ValidatedEndpoint()
+	region, err := cfg.ValidatedRegion()
 	if err != nil {
 		return nil, err
 	}
-	region, err := cfg.ValidatedRegion()
+	endpoint, virtualHost, err := cfg.resolveTarget(bucket, region)
 	if err != nil {
 		return nil, err
 	}
@@ -231,7 +386,7 @@ func signPresignedQueryAt(
 	amzDate := now.UTC().Format("20060102T150405Z")
 	dateStamp := now.UTC().Format("20060102")
 	host := hostHeaderForURL(endpoint)
-	canonicalURI := canonicalPathStyleURI(endpoint, bucket, key)
+	canonicalURI := canonicalURIForTarget(endpoint, virtualHost, bucket, key)
 	credentialScope := fmt.Sprintf("%s/%s/%s/%s", dateStamp, region, AWSService, AWSTerminator)
 
 	headersToSign := map[string]string{
@@ -270,10 +425,16 @@ func signPresignedQueryAt(
 		params = append(params, kv{URIEncode("X-Amz-Security-Token", true), URIEncode(sessionToken, true)})
 	}
 	if disp := strings.TrimSpace(responseContentDisposition); disp != "" {
-		if len(disp) > 255 || hasControl(disp) {
+		if len(disp) > 1024 || hasControl(disp) {
 			return nil, fmt.Errorf("r2uploads: invalid response_content_disposition")
 		}
 		params = append(params, kv{URIEncode("response-content-disposition", true), URIEncode(disp, true)})
+	}
+	if rct := strings.TrimSpace(responseContentType); rct != "" {
+		if len(rct) > 255 || hasControl(rct) {
+			return nil, fmt.Errorf("r2uploads: invalid response_content_type")
+		}
+		params = append(params, kv{URIEncode("response-content-type", true), URIEncode(rct, true)})
 	}
 
 	slices.SortFunc(params, func(a, b kv) int {
@@ -315,14 +476,29 @@ func SignHeaderHeadAt(cfg Config, bucket, key string, now time.Time) (*SignedHea
 	return signHeaderEmptyBodyAt(cfg, bucket, "HEAD", key, now)
 }
 
+// SignHeaderHead signs an empty-body HEAD request at the current UTC time.
+func SignHeaderHead(cfg Config, bucket, key string) (*SignedHeaderRequest, error) {
+	return SignHeaderHeadAt(cfg, bucket, key, time.Now().UTC())
+}
+
 // SignHeaderGetAt signs an empty-body GET request with AWS SigV4 Authorization header.
 func SignHeaderGetAt(cfg Config, bucket, key string, now time.Time) (*SignedHeaderRequest, error) {
 	return signHeaderEmptyBodyAt(cfg, bucket, "GET", key, now)
 }
 
+// SignHeaderGet signs an empty-body GET request at the current UTC time.
+func SignHeaderGet(cfg Config, bucket, key string) (*SignedHeaderRequest, error) {
+	return SignHeaderGetAt(cfg, bucket, key, time.Now().UTC())
+}
+
 // SignHeaderDeleteAt signs an empty-body DELETE request with AWS SigV4 Authorization header.
 func SignHeaderDeleteAt(cfg Config, bucket, key string, now time.Time) (*SignedHeaderRequest, error) {
 	return signHeaderEmptyBodyAt(cfg, bucket, "DELETE", key, now)
+}
+
+// SignHeaderDelete signs an empty-body DELETE request at the current UTC time.
+func SignHeaderDelete(cfg Config, bucket, key string) (*SignedHeaderRequest, error) {
+	return SignHeaderDeleteAt(cfg, bucket, key, time.Now().UTC())
 }
 
 func signHeaderEmptyBodyAt(cfg Config, bucket, method, key string, now time.Time) (*SignedHeaderRequest, error) {
@@ -336,11 +512,11 @@ func signHeaderEmptyBodyAt(cfg Config, bucket, method, key string, now time.Time
 	if err := ValidateObjectKey(key); err != nil {
 		return nil, err
 	}
-	endpoint, err := cfg.ValidatedEndpoint()
+	region, err := cfg.ValidatedRegion()
 	if err != nil {
 		return nil, err
 	}
-	region, err := cfg.ValidatedRegion()
+	endpoint, virtualHost, err := cfg.resolveTarget(bucket, region)
 	if err != nil {
 		return nil, err
 	}
@@ -352,7 +528,7 @@ func signHeaderEmptyBodyAt(cfg Config, bucket, method, key string, now time.Time
 	amzDate := now.UTC().Format("20060102T150405Z")
 	dateStamp := now.UTC().Format("20060102")
 	host := hostHeaderForURL(endpoint)
-	canonicalURI := canonicalPathStyleURI(endpoint, bucket, key)
+	canonicalURI := canonicalURIForTarget(endpoint, virtualHost, bucket, key)
 	credentialScope := fmt.Sprintf("%s/%s/%s/%s", dateStamp, region, AWSService, AWSTerminator)
 
 	headersToSign := map[string]string{
@@ -381,6 +557,11 @@ func signHeaderEmptyBodyAt(cfg Config, bucket, method, key string, now time.Time
 		CanonicalRequest: canonicalRequest,
 		Signature:        signature,
 	}, nil
+}
+
+// SignHeaderPut signs a server-side PUT request at the current UTC time.
+func SignHeaderPut(cfg Config, bucket, key string, body []byte, contentType, cacheControl string) (*SignedPutRequest, error) {
+	return SignHeaderPutAt(cfg, bucket, key, body, contentType, cacheControl, time.Now().UTC())
 }
 
 // SignHeaderPutAt signs a server-side PUT request with a concrete byte body
@@ -415,11 +596,11 @@ func SignHeaderPutAt(cfg Config, bucket, key string, body []byte, contentType, c
 		}
 	}
 
-	endpoint, err := cfg.ValidatedEndpoint()
+	region, err := cfg.ValidatedRegion()
 	if err != nil {
 		return nil, err
 	}
-	region, err := cfg.ValidatedRegion()
+	endpoint, virtualHost, err := cfg.resolveTarget(bucket, region)
 	if err != nil {
 		return nil, err
 	}
@@ -431,7 +612,7 @@ func SignHeaderPutAt(cfg Config, bucket, key string, body []byte, contentType, c
 	amzDate := now.UTC().Format("20060102T150405Z")
 	dateStamp := now.UTC().Format("20060102")
 	host := hostHeaderForURL(endpoint)
-	canonicalURI := canonicalPathStyleURI(endpoint, bucket, key)
+	canonicalURI := canonicalURIForTarget(endpoint, virtualHost, bucket, key)
 	credentialScope := fmt.Sprintf("%s/%s/%s/%s", dateStamp, region, AWSService, AWSTerminator)
 	sum := sha256.Sum256(body)
 	contentSHA256 := hex.EncodeToString(sum[:])

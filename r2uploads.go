@@ -55,7 +55,13 @@ type Config struct {
 	AllowedContentTypes    string
 	AllowActivePublicTypes bool
 	AllowInsecureEndpoint  bool
-	HTTPClient             *http.Client
+	// UseVirtualHostStyle enables S3 virtual-host-style addressing
+	// (`https://<bucket>.<endpoint-host>/<key>`) instead of path-style
+	// (`https://<endpoint-host>/<bucket>/<key>`). When Endpoint is empty and
+	// Region is a concrete AWS region (not "auto"), virtual-host AWS S3
+	// (`https://<bucket>.s3.<region>.amazonaws.com/<key>`) is used automatically.
+	UseVirtualHostStyle bool
+	HTTPClient          *http.Client
 }
 
 // DefaultConfig returns a Config populated with safe defaults.
@@ -119,9 +125,88 @@ func (c Config) AllowedMIMETypes() []string {
 }
 
 // ValidatedEndpoint parses and validates Config.Endpoint (origin-only HTTPS, or
-// loopback HTTP when AllowInsecureEndpoint is true).
+// loopback HTTP when AllowInsecureEndpoint is true). When Endpoint is empty and
+// Bucket + a non-"auto" AWS Region are configured, it resolves the default AWS S3
+// virtual-host endpoint `https://<bucket>.s3.<region>.amazonaws.com`.
 func (c Config) ValidatedEndpoint() (*url.URL, error) {
-	return validateBaseURL(c.Endpoint, c.AllowInsecureEndpoint, "R2_UPLOADS_ENDPOINT", true)
+	if strings.TrimSpace(c.Endpoint) != "" {
+		return validateBaseURL(c.Endpoint, c.AllowInsecureEndpoint, "R2_UPLOADS_ENDPOINT", true)
+	}
+	bucket, err := c.ValidatedBucket()
+	if err != nil {
+		return nil, fmt.Errorf("r2uploads: R2_UPLOADS_ENDPOINT must be set (or configure bucket and AWS region for virtual-host S3): %w", err)
+	}
+	region, err := c.ValidatedRegion()
+	if err != nil {
+		return nil, err
+	}
+	u, _, err := c.resolveTarget(bucket, region)
+	return u, err
+}
+
+func awsVirtualHostBucket(hostLower string) (string, bool) {
+	if !strings.HasSuffix(hostLower, ".amazonaws.com") {
+		return "", false
+	}
+	prefix := strings.TrimSuffix(hostLower, ".amazonaws.com")
+	if prefix == "s3" || strings.HasPrefix(prefix, "s3.") {
+		return "", false
+	}
+	if idx := strings.LastIndex(prefix, ".s3."); idx > 0 {
+		return prefix[:idx], true
+	}
+	if strings.HasSuffix(prefix, ".s3") {
+		bucket := strings.TrimSuffix(prefix, ".s3")
+		if bucket != "" {
+			return bucket, true
+		}
+	}
+	return "", false
+}
+
+// resolveTarget resolves the scheme/host URL and whether virtual-host-style
+// canonical URI (`/<key>`) should be used for bucket and region.
+func (c Config) resolveTarget(bucket, region string) (*url.URL, bool, error) {
+	trimmedEndpoint := strings.TrimSpace(c.Endpoint)
+	if trimmedEndpoint == "" {
+		if region == "" || region == "auto" {
+			return nil, false, fmt.Errorf("r2uploads: R2_UPLOADS_ENDPOINT is required when region is %q (set an AWS region like \"us-east-1\" for virtual-host AWS S3)", region)
+		}
+		return &url.URL{
+			Scheme: "https",
+			Host:   fmt.Sprintf("%s.s3.%s.amazonaws.com", bucket, region),
+		}, true, nil
+	}
+
+	parsed, err := validateBaseURL(trimmedEndpoint, c.AllowInsecureEndpoint, "R2_UPLOADS_ENDPOINT", true)
+	if err != nil {
+		return nil, false, err
+	}
+
+	hostLower := strings.ToLower(parsed.Hostname())
+	if pinnedBucket, isBucketHost := awsVirtualHostBucket(hostLower); isBucketHost {
+		if !strings.EqualFold(pinnedBucket, bucket) {
+			return nil, false, fmt.Errorf("r2uploads: endpoint host %q is pinned to bucket %q (cannot sign for %q); leave Endpoint empty or use https://s3.%s.amazonaws.com for multi-bucket virtual-host S3", parsed.Host, pinnedBucket, bucket, region)
+		}
+		return parsed, true, nil
+	}
+
+	if c.UseVirtualHostStyle {
+		if net.ParseIP(parsed.Hostname()) != nil {
+			return nil, false, fmt.Errorf("r2uploads: UseVirtualHostStyle cannot be used with IP address endpoint %q", parsed.Host)
+		}
+		u := *parsed
+		if !strings.HasPrefix(hostLower, bucket+".") {
+			if port := parsed.Port(); port != "" {
+				u.Host = bucket + "." + parsed.Hostname() + ":" + port
+			} else {
+				u.Host = bucket + "." + parsed.Hostname()
+			}
+		}
+		return &u, true, nil
+	}
+
+	return parsed, false, nil
 }
 
 // ValidatedPublicBaseURL parses and validates the optional PublicBaseURL.
@@ -165,17 +250,25 @@ func (c Config) ValidatedRegion() (string, error) {
 
 // ValidateReady checks that all settings required for signing are valid.
 func (c Config) ValidateReady() error {
-	if _, err := c.ValidatedEndpoint(); err != nil {
+	bucket, err := c.ValidatedBucket()
+	if err != nil {
 		return err
 	}
-	if _, err := c.ValidatedBucket(); err != nil {
+	privateBucket, err := c.ValidatedPrivateBucket()
+	if err != nil {
 		return err
 	}
-	if _, err := c.ValidatedPrivateBucket(); err != nil {
+	region, err := c.ValidatedRegion()
+	if err != nil {
 		return err
 	}
-	if _, err := c.ValidatedRegion(); err != nil {
+	if _, _, err := c.resolveTarget(bucket, region); err != nil {
 		return err
+	}
+	if privateBucket != "" {
+		if _, _, err := c.resolveTarget(privateBucket, region); err != nil {
+			return err
+		}
 	}
 	if _, err := c.ValidatedPublicBaseURL(); err != nil {
 		return err
@@ -259,6 +352,7 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		AllowedContentTypes:    env.String("R2_UPLOADS_ALLOWED_CONTENT_TYPES", DefaultAllowedTypes),
 		AllowActivePublicTypes: env.Bool("R2_UPLOADS_ALLOW_ACTIVE_PUBLIC_TYPES", false),
 		AllowInsecureEndpoint:  env.Bool("R2_UPLOADS_ALLOW_INSECURE_ENDPOINT", false),
+		UseVirtualHostStyle:    env.Bool("R2_UPLOADS_USE_VIRTUAL_HOST_STYLE", false),
 	}
 
 	for _, fn := range p.configure {

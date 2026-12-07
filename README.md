@@ -217,8 +217,9 @@ go get github.com/kitze/laravel-go-r2-uploads
 
 ## Key Features
 
-- Zero-bloat pure-Go AWS SigV4 signing for Cloudflare R2 and S3-compatible buckets (no heavy AWS SDK).
-- Presigned PUT and GET URL generation plus direct PUT, HEAD verification, and DELETE operations.
+- Zero-bloat pure-Go AWS SigV4 signing for Cloudflare R2 (path-style) and AWS S3 (virtual-host `https://<bucket>.s3.<region>.amazonaws.com/<key>`).
+- Presigned PUT and GET URL generation including `PresignGetWithFilename` / `PresignGetOptions` for signed `response-content-disposition` download filenames and `response-content-type` overrides.
+- Server-side SigV4 header signers (`SignHeaderPutAt`/`SignHeaderPut`, `SignHeaderHeadAt`/`SignHeaderHead`, `SignHeaderGetAt`/`SignHeaderGet`, `SignHeaderDeleteAt`/`SignHeaderDelete`) and client operations (`PutObject`, `HeadObject`, `VerifyObject`, `GetObject`, `DeleteObject`).
 - Private bucket streaming proxy supporting HTTP `Range` requests, ETag, and cache headers.
 - Built-in artwork/upload helpers and clean Laravel package registration via `r2uploads.New()`.
 
@@ -244,6 +245,50 @@ func Options() laravel.Options {
 
 // Retrieve inside any handler:
 // r2 := r2uploads.From(r)
+```
+
+## What's New in v0.2.0
+
+### Virtual-Host AWS S3 Endpoint Support
+
+Leave `Endpoint` empty with an AWS `Region` (e.g. `us-east-1`) — or set `UseVirtualHostStyle: true` (env `R2_UPLOADS_USE_VIRTUAL_HOST_STYLE=true`) — to sign virtual-host AWS S3 URLs (`https://<bucket>.s3.<region>.amazonaws.com/<key>`) with canonical URI `/<key>`. Cloudflare R2 path-style endpoints (`https://<account>.r2.cloudflarestorage.com/<bucket>/<key>`) continue working identically.
+
+```go
+cfg := r2uploads.DefaultConfig()
+cfg.Enabled = true
+cfg.Bucket = "my-downloads"
+cfg.Region = "eu-central-1" // Endpoint empty -> https://my-downloads.s3.eu-central-1.amazonaws.com/<key>
+cfg.AccessKeyID = os.Getenv("AWS_ACCESS_KEY_ID")
+cfg.SecretAccessKey = os.Getenv("AWS_SECRET_ACCESS_KEY")
+
+client, err := r2uploads.NewClient(cfg)
+```
+
+### Presigned Download Filenames (`response-content-disposition`)
+
+Sign `response-content-disposition=attachment; filename="..."` (with automatic sanitization and RFC 6266 UTF-8 `filename*=` encoding) directly in the SigV4 canonical query string:
+
+```go
+// Shorthand for attachment download filename:
+signed, err := client.PresignGetWithFilename("releases/v2/app.dmg", "My App 2.0.dmg", 15*time.Minute)
+
+// Full options (bucket override, filename or explicit disposition, response-content-type, TTL):
+signed, err = client.PresignGetWithOptions("invoices/2026.pdf", r2uploads.PresignGetOptions{
+	Bucket:              "my-private-bucket",
+	Filename:            "Invoice 2026.pdf",
+	ResponseContentType: "application/pdf",
+	TTL:                 15 * time.Minute,
+})
+```
+
+### Server-Side SigV4 GET & DELETE Helpers
+
+Use `client.GetObject` / `client.DeleteObject` directly, or sign requests manually with `SignHeaderGetAt` / `SignHeaderGet` and `SignHeaderDeleteAt` / `SignHeaderDelete` (plus `signed.ApplyHeaders(req)`):
+
+```go
+signed, err := r2uploads.SignHeaderGet(cfg, cfg.Bucket, "exports/report.csv")
+req, _ := http.NewRequestWithContext(ctx, http.MethodGet, signed.URL, nil)
+signed.ApplyHeaders(req)
 ```
 
 ## Verification

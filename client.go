@@ -250,15 +250,58 @@ func (c *Client) PresignGet(key, responseContentDisposition string, ttl time.Dur
 
 // PresignGetInBucket signs a presigned GET URL against bucket.
 func (c *Client) PresignGetInBucket(bucket, key, responseContentDisposition string, ttl time.Duration) (*SignedPresignedURL, error) {
+	return c.PresignGetWithOptions(key, PresignGetOptions{
+		Bucket:                     bucket,
+		ResponseContentDisposition: responseContentDisposition,
+		TTL:                        ttl,
+	})
+}
+
+// PresignGetWithFilename signs a presigned GET URL against the primary bucket
+// with a sanitized `response-content-disposition=attachment; filename="..."`
+// query parameter when filename is non-empty.
+func (c *Client) PresignGetWithFilename(key, filename string, ttl time.Duration) (*SignedPresignedURL, error) {
+	bucket, err := c.cfg.ValidatedBucket()
+	if err != nil {
+		return nil, err
+	}
+	return c.PresignGetWithFilenameInBucket(bucket, key, filename, ttl)
+}
+
+// PresignGetWithFilenameInBucket signs a presigned GET URL against bucket with
+// a sanitized attachment download filename when filename is non-empty.
+func (c *Client) PresignGetWithFilenameInBucket(bucket, key, filename string, ttl time.Duration) (*SignedPresignedURL, error) {
+	return c.PresignGetWithOptions(key, PresignGetOptions{
+		Bucket:   bucket,
+		Filename: filename,
+		TTL:      ttl,
+	})
+}
+
+// PresignGetWithOptions signs a presigned GET URL using PresignGetOptions
+// (supporting bucket override, sanitized attachment Filename or explicit
+// ResponseContentDisposition, optional ResponseContentType, and clamped TTL).
+func (c *Client) PresignGetWithOptions(key string, opts PresignGetOptions) (*SignedPresignedURL, error) {
 	if err := c.ensureReady(); err != nil {
 		return nil, err
 	}
+	bucket := strings.TrimSpace(opts.Bucket)
+	if bucket == "" {
+		var err error
+		bucket, err = c.cfg.ValidatedBucket()
+		if err != nil {
+			return nil, err
+		}
+	}
+	ttl := opts.TTL
 	if ttl <= 0 {
 		ttl = c.cfg.EffectiveGetTTL()
 	} else if maxTTL := time.Duration(MaxPresignGetTTLSeconds) * time.Second; ttl > maxTTL {
 		ttl = maxTTL
 	}
-	return SignPresignedGetAt(c.cfg, bucket, key, responseContentDisposition, ttl, time.Now().UTC())
+	opts.Bucket = bucket
+	opts.TTL = ttl
+	return SignPresignedGetWithOptionsAt(c.cfg, bucket, key, opts, time.Now().UTC())
 }
 
 // HeadObject performs a SigV4 header-signed HEAD request to check existence,
@@ -387,16 +430,7 @@ func (c *Client) PutObjectInBucket(ctx context.Context, bucket, key string, body
 		return nil, err
 	}
 	req.ContentLength = int64(len(body))
-	req.Header.Set("Content-Type", signed.ContentType)
-	req.Header.Set("X-Amz-Date", signed.AmzDate)
-	req.Header.Set("X-Amz-Content-Sha256", signed.ContentSHA256)
-	req.Header.Set("Authorization", signed.Authorization)
-	if signed.CacheControl != "" {
-		req.Header.Set("Cache-Control", signed.CacheControl)
-	}
-	if signed.SecurityToken != "" {
-		req.Header.Set("X-Amz-Security-Token", signed.SecurityToken)
-	}
+	signed.ApplyHeaders(req)
 
 	resp, err := c.http.Do(req)
 	if err != nil {
@@ -652,12 +686,7 @@ func (c *Client) checkPublicActiveContentType(bucket, contentType string) error 
 }
 
 func applyEmptyBodySigHeaders(req *http.Request, signed *SignedHeaderRequest) {
-	req.Header.Set("X-Amz-Date", signed.AmzDate)
-	req.Header.Set("X-Amz-Content-Sha256", signed.ContentSHA256)
-	req.Header.Set("Authorization", signed.Authorization)
-	if signed.SecurityToken != "" {
-		req.Header.Set("X-Amz-Security-Token", signed.SecurityToken)
-	}
+	signed.ApplyHeaders(req)
 }
 
 func baseMediaType(ct string) string {
