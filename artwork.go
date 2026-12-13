@@ -3,6 +3,7 @@ package r2uploads
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"strings"
@@ -48,12 +49,72 @@ func DetectArtworkFormat(data []byte) (ArtworkFormat, bool) {
 		data[len(data)-1] == 0x3b {
 		return ArtworkGIF, true
 	}
-	if len(data) <= MaxStillArtworkSize &&
-		bytes.Equal(data[:4], []byte("RIFF")) &&
-		bytes.Equal(data[8:12], []byte("WEBP")) {
+	if len(data) <= MaxStillArtworkSize && isValidStillWebP(data) {
 		return ArtworkWebP, true
 	}
 	return "", false
+}
+
+// isValidStillWebP validates a WebP RIFF container and rejects animated WebP files
+// (VP8X animation flag or ANIM/ANMF chunks) as well as malformed/truncated containers.
+func isValidStillWebP(data []byte) bool {
+	if len(data) < 20 || !bytes.Equal(data[:4], []byte("RIFF")) || !bytes.Equal(data[8:12], []byte("WEBP")) {
+		return false
+	}
+	riffSize := int(binary.LittleEndian.Uint32(data[4:8]))
+	if riffSize < 12 || 8+riffSize > len(data) {
+		return false
+	}
+	limit := 8 + riffSize
+	offset := 12
+	hasImageBitstream := false
+
+	for offset+8 <= limit {
+		fourCC := string(data[offset : offset+4])
+		chunkSize := int(binary.LittleEndian.Uint32(data[offset+4 : offset+8]))
+		payloadStart := offset + 8
+		payloadEnd := payloadStart + chunkSize
+		if chunkSize < 0 || payloadEnd > limit {
+			return false
+		}
+		payload := data[payloadStart:payloadEnd]
+
+		switch fourCC {
+		case "VP8 ":
+			// Lossy keyframe header: 3-byte frame tag (bit 0 == 0 for keyframe) + 0x9d 0x01 0x2a sync code.
+			if len(payload) < 10 || (payload[0]&0x01) != 0 || payload[3] != 0x9d || payload[4] != 0x01 || payload[5] != 0x2a {
+				return false
+			}
+			hasImageBitstream = true
+		case "VP8L":
+			// Lossless signature byte is 0x2f and header is at least 5 bytes.
+			if len(payload) < 5 || payload[0] != 0x2f {
+				return false
+			}
+			hasImageBitstream = true
+		case "VP8X":
+			if len(payload) < 10 {
+				return false
+			}
+			// Bit 1 (0x02) of flags byte indicates animated WebP.
+			if (payload[0] & 0x02) != 0 {
+				return false
+			}
+		case "ANIM", "ANMF":
+			return false
+		}
+
+		next := payloadEnd
+		if chunkSize%2 == 1 {
+			next++
+		}
+		if next > limit {
+			return false
+		}
+		offset = next
+	}
+
+	return hasImageBitstream && offset == limit
 }
 
 // SponsorArtworkKey computes `sponsors/<sha256(owner)[:24]>/<sha256(data)>.<ext>`.

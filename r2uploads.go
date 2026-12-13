@@ -28,6 +28,7 @@ const (
 	MaxSinglePutBytes       = 5 * 1024 * 1024 * 1024 // 5 GiB
 	DefaultMaxFileBytes     = 10 * 1024 * 1024       // 10 MiB
 	DefaultAllowedTypes     = "image/png,image/jpeg,image/webp,image/gif"
+	DefaultOperationTimeout = 60 * time.Second
 )
 
 // Visibility controls whether an upload targets the public or private bucket.
@@ -61,7 +62,10 @@ type Config struct {
 	// Region is a concrete AWS region (not "auto"), virtual-host AWS S3
 	// (`https://<bucket>.s3.<region>.amazonaws.com/<key>`) is used automatically.
 	UseVirtualHostStyle bool
-	HTTPClient          *http.Client
+	// OperationTimeout bounds non-streaming HEAD, PUT, and DELETE requests (default 60s).
+	// Streaming GET requests are not bounded by this timeout.
+	OperationTimeout time.Duration
+	HTTPClient       *http.Client
 }
 
 // DefaultConfig returns a Config populated with safe defaults.
@@ -171,6 +175,12 @@ func (c Config) resolveTarget(bucket, region string) (*url.URL, bool, error) {
 	if trimmedEndpoint == "" {
 		if region == "" || region == "auto" {
 			return nil, false, fmt.Errorf("r2uploads: R2_UPLOADS_ENDPOINT is required when region is %q (set an AWS region like \"us-east-1\" for virtual-host AWS S3)", region)
+		}
+		if strings.Contains(bucket, ".") {
+			return &url.URL{
+				Scheme: "https",
+				Host:   fmt.Sprintf("s3.%s.amazonaws.com", region),
+			}, false, nil
 		}
 		return &url.URL{
 			Scheme: "https",
@@ -407,7 +417,7 @@ func validateBaseURL(raw string, allowInsecure bool, name string, requireOriginO
 	if err != nil || parsed.Host == "" {
 		return nil, fmt.Errorf("r2uploads: %s is not a valid URL", name)
 	}
-	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+	if parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" {
 		return nil, fmt.Errorf("r2uploads: %s must not contain credentials, query, or fragment", name)
 	}
 	if requireOriginOnly && parsed.Path != "" && parsed.Path != "/" {

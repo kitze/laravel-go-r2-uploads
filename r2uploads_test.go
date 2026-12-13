@@ -90,7 +90,12 @@ func TestKeyValidationAndArtworkHelpers(t *testing.T) {
 		t.Fatalf("valid key rejected: %v", err)
 	}
 
-	webp := []byte("RIFF\x00\x00\x00\x00WEBP\x01\x02\x03\x04")
+	webp := []byte{
+		'R', 'I', 'F', 'F', 22, 0, 0, 0,
+		'W', 'E', 'B', 'P',
+		'V', 'P', '8', 'L', 10, 0, 0, 0,
+		0x2f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	}
 	fmtDetected, ok := r2uploads.DetectArtworkFormat(webp)
 	if !ok || fmtDetected != r2uploads.ArtworkWebP {
 		t.Fatalf("DetectArtworkFormat webp = (%v, %v)", fmtDetected, ok)

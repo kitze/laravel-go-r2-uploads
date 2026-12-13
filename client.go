@@ -27,6 +27,26 @@ type Error struct {
 func (e Error) Error() string   { return e.Message }
 func (e Error) StatusCode() int { return e.Code }
 
+// StreamCopyError wraps an error encountered while streaming an object body to a client
+// after HTTP response headers have already been committed.
+type StreamCopyError struct {
+	Err error
+}
+
+func (e *StreamCopyError) Error() string {
+	if e == nil || e.Err == nil {
+		return "r2uploads: stream copy failed"
+	}
+	return "r2uploads: stream copy failed: " + e.Err.Error()
+}
+
+func (e *StreamCopyError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
 var (
 	ErrDisabled              = Error{Code: http.StatusServiceUnavailable, Message: "R2 uploads are disabled."}
 	ErrPrivateBucketRequired = Error{Code: http.StatusInternalServerError, Message: "Private uploads require a dedicated R2_UPLOADS_PRIVATE_BUCKET distinct from R2_UPLOADS_BUCKET when R2_UPLOADS_PUBLIC_BASE_URL is configured."}
@@ -199,9 +219,41 @@ func GenerateObjectKey(purpose, contentType string, now time.Time) (string, erro
 	return key, nil
 }
 
+func (c *Client) primaryBucket() (string, error) {
+	if !c.cfg.Enabled {
+		return "", ErrDisabled
+	}
+	return c.cfg.ValidatedBucket()
+}
+
+func (c *Client) withOperationTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timeout := c.cfg.OperationTimeout
+	if timeout <= 0 {
+		timeout = DefaultOperationTimeout
+	}
+	return context.WithTimeout(ctx, timeout)
+}
+
+func transportError(err error, operation string) error {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return context.Canceled
+	case errors.Is(err, context.DeadlineExceeded):
+		return context.DeadlineExceeded
+	default:
+		return Error{
+			Code:    http.StatusBadGateway,
+			Message: "failed to reach R2 for " + operation,
+		}
+	}
+}
+
 // PresignPut signs a presigned PUT URL against the primary bucket.
 func (c *Client) PresignPut(key, contentType string, contentLength uint64, ttl time.Duration) (*SignedPresignedURL, error) {
-	bucket, err := c.cfg.ValidatedBucket()
+	bucket, err := c.primaryBucket()
 	if err != nil {
 		return nil, err
 	}
@@ -241,7 +293,7 @@ func (c *Client) PresignPutInBucket(bucket, key, contentType string, contentLeng
 
 // PresignGet signs a presigned GET URL against the primary bucket.
 func (c *Client) PresignGet(key, responseContentDisposition string, ttl time.Duration) (*SignedPresignedURL, error) {
-	bucket, err := c.cfg.ValidatedBucket()
+	bucket, err := c.primaryBucket()
 	if err != nil {
 		return nil, err
 	}
@@ -261,7 +313,7 @@ func (c *Client) PresignGetInBucket(bucket, key, responseContentDisposition stri
 // with a sanitized `response-content-disposition=attachment; filename="..."`
 // query parameter when filename is non-empty.
 func (c *Client) PresignGetWithFilename(key, filename string, ttl time.Duration) (*SignedPresignedURL, error) {
-	bucket, err := c.cfg.ValidatedBucket()
+	bucket, err := c.primaryBucket()
 	if err != nil {
 		return nil, err
 	}
@@ -308,7 +360,7 @@ func (c *Client) PresignGetWithOptions(key string, opts PresignGetOptions) (*Sig
 // content-length, content-type, and ETag. Returns (&ObjectMeta{Exists: false}, nil)
 // on 404.
 func (c *Client) HeadObject(ctx context.Context, key string) (*ObjectMeta, error) {
-	bucket, err := c.cfg.ValidatedBucket()
+	bucket, err := c.primaryBucket()
 	if err != nil {
 		return nil, err
 	}
@@ -320,11 +372,18 @@ func (c *Client) HeadObjectInBucket(ctx context.Context, bucket, key string) (*O
 	if err := c.ensureReady(); err != nil {
 		return nil, err
 	}
-	signed, err := SignHeaderHeadAt(c.cfg, bucket, key, time.Now().UTC())
+	validBucket, err := validateBucketName(bucket, "bucket")
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, signed.URL, nil)
+	signed, err := SignHeaderHeadAt(c.cfg, validBucket, key, time.Now().UTC())
+	if err != nil {
+		return nil, err
+	}
+	opCtx, cancel := c.withOperationTimeout(ctx)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(opCtx, http.MethodHead, signed.URL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -332,12 +391,12 @@ func (c *Client) HeadObjectInBucket(ctx context.Context, bucket, key string) (*O
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, Error{Code: http.StatusBadGateway, Message: "failed to reach R2 for HEAD"}
+		return nil, transportError(err, "HEAD")
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNotFound {
-		return &ObjectMeta{Bucket: bucket, Key: key, Exists: false}, nil
+		return &ObjectMeta{Bucket: validBucket, Key: key, Exists: false}, nil
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, Error{Code: http.StatusBadGateway, Message: fmt.Sprintf("R2 HEAD failed with HTTP %d", resp.StatusCode)}
@@ -350,7 +409,7 @@ func (c *Client) HeadObjectInBucket(ctx context.Context, bucket, key string) (*O
 		}
 	}
 	return &ObjectMeta{
-		Bucket:       bucket,
+		Bucket:       validBucket,
 		Key:          key,
 		Exists:       true,
 		Size:         size,
@@ -393,7 +452,7 @@ func (c *Client) VerifyObject(ctx context.Context, key string, expectedSize int6
 // PutObject performs a server-side SigV4 header-signed PUT upload of body to the
 // primary bucket.
 func (c *Client) PutObject(ctx context.Context, key string, body []byte, contentType, cacheControl string) (*PutObjectResult, error) {
-	bucket, err := c.cfg.ValidatedBucket()
+	bucket, err := c.primaryBucket()
 	if err != nil {
 		return nil, err
 	}
@@ -425,7 +484,10 @@ func (c *Client) PutObjectInBucket(ctx context.Context, bucket, key string, body
 		return nil, err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, signed.URL, bytes.NewReader(body))
+	opCtx, cancel := c.withOperationTimeout(ctx)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(opCtx, http.MethodPut, signed.URL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -434,10 +496,17 @@ func (c *Client) PutObjectInBucket(ctx context.Context, bucket, key string, body
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, Error{Code: http.StatusBadGateway, Message: "failed to reach R2 for PUT"}
+		return nil, transportError(err, "PUT")
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if _, copyErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 4096)); copyErr != nil {
+		if errors.Is(copyErr, context.Canceled) || errors.Is(copyErr, context.DeadlineExceeded) {
+			return nil, transportError(copyErr, "PUT")
+		}
+		if err := opCtx.Err(); err != nil {
+			return nil, transportError(err, "PUT")
+		}
+	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, Error{Code: http.StatusBadGateway, Message: fmt.Sprintf("R2 PUT failed with HTTP %d", resp.StatusCode)}
@@ -461,7 +530,7 @@ func (c *Client) PutObjectInBucket(ctx context.Context, bucket, key string, body
 // DeleteObject performs a SigV4 header-signed DELETE against the primary bucket.
 // Accepts HTTP 200 or 204; rejects 404 (NoSuchBucket / misrouted endpoint).
 func (c *Client) DeleteObject(ctx context.Context, key string) error {
-	bucket, err := c.cfg.ValidatedBucket()
+	bucket, err := c.primaryBucket()
 	if err != nil {
 		return err
 	}
@@ -477,7 +546,10 @@ func (c *Client) DeleteObjectInBucket(ctx context.Context, bucket, key string) e
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, signed.URL, nil)
+	opCtx, cancel := c.withOperationTimeout(ctx)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(opCtx, http.MethodDelete, signed.URL, nil)
 	if err != nil {
 		return err
 	}
@@ -485,10 +557,17 @@ func (c *Client) DeleteObjectInBucket(ctx context.Context, bucket, key string) e
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return Error{Code: http.StatusBadGateway, Message: "failed to reach R2 for DELETE"}
+		return transportError(err, "DELETE")
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if _, copyErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 4096)); copyErr != nil {
+		if errors.Is(copyErr, context.Canceled) || errors.Is(copyErr, context.DeadlineExceeded) {
+			return transportError(copyErr, "DELETE")
+		}
+		if err := opCtx.Err(); err != nil {
+			return transportError(err, "DELETE")
+		}
+	}
 
 	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent {
 		return nil
@@ -500,6 +579,10 @@ func (c *Client) DeleteObjectInBucket(ctx context.Context, bucket, key string) e
 // primary bucket when bucket is empty), forwarding optional Range / If-None-Match
 // headers.
 func (c *Client) GetObject(ctx context.Context, bucket, key, rangeHeader, ifNoneMatch string) (*ObjectStream, error) {
+	return c.openObject(ctx, http.MethodGet, bucket, key, rangeHeader, ifNoneMatch)
+}
+
+func (c *Client) openObject(ctx context.Context, method, bucket, key, rangeHeader, ifNoneMatch string) (*ObjectStream, error) {
 	if err := c.ensureReady(); err != nil {
 		return nil, err
 	}
@@ -510,16 +593,26 @@ func (c *Client) GetObject(ctx context.Context, bucket, key, rangeHeader, ifNone
 			return nil, err
 		}
 	}
-	signed, err := SignHeaderGetAt(c.cfg, bucket, key, time.Now().UTC())
+	var (
+		signed *SignedHeaderRequest
+		err    error
+	)
+	if method == http.MethodHead {
+		signed, err = SignHeaderHeadAt(c.cfg, bucket, key, time.Now().UTC())
+	} else {
+		method = http.MethodGet
+		signed, err = SignHeaderGetAt(c.cfg, bucket, key, time.Now().UTC())
+	}
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, signed.URL, nil)
+	req, err := http.NewRequestWithContext(ctx, method, signed.URL, nil)
 	if err != nil {
 		return nil, err
 	}
 	applyEmptyBodySigHeaders(req, signed)
-	if rangeHeader != "" {
+	req.Header.Set("Accept-Encoding", "identity")
+	if method == http.MethodGet && rangeHeader != "" {
 		req.Header.Set("Range", rangeHeader)
 	}
 	if ifNoneMatch != "" {
@@ -528,7 +621,7 @@ func (c *Client) GetObject(ctx context.Context, bucket, key, rangeHeader, ifNone
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, Error{Code: http.StatusBadGateway, Message: "failed to reach R2 for GET"}
+		return nil, transportError(err, method)
 	}
 	if resp.StatusCode == http.StatusNotFound {
 		resp.Body.Close()
@@ -539,7 +632,7 @@ func (c *Client) GetObject(ctx context.Context, bucket, key, rangeHeader, ifNone
 		resp.StatusCode != http.StatusNotModified &&
 		resp.StatusCode != http.StatusRequestedRangeNotSatisfiable {
 		resp.Body.Close()
-		return nil, Error{Code: http.StatusBadGateway, Message: fmt.Sprintf("R2 GET failed with HTTP %d", resp.StatusCode)}
+		return nil, Error{Code: http.StatusBadGateway, Message: fmt.Sprintf("R2 %s failed with HTTP %d", method, resp.StatusCode)}
 	}
 
 	return &ObjectStream{
@@ -561,6 +654,11 @@ func (c *Client) GetObject(ctx context.Context, bucket, key, rangeHeader, ifNone
 // Satisfiable, ETag, and safe security headers (`X-Content-Type-Options: nosniff`,
 // `Content-Security-Policy: sandbox`).
 func (c *Client) StreamPrivateProxy(ctx context.Context, w http.ResponseWriter, r *http.Request, key string, opts ProxyOptions) error {
+	if !c.cfg.Enabled {
+		http.Error(w, ErrDisabled.Message, ErrDisabled.Code)
+		return ErrDisabled
+	}
+
 	bucket := strings.TrimSpace(opts.Bucket)
 	if bucket == "" {
 		resolved, err := c.ResolveBucket(VisibilityPrivate)
@@ -576,7 +674,18 @@ func (c *Client) StreamPrivateProxy(ctx context.Context, w http.ResponseWriter, 
 		bucket = resolved
 	}
 
-	stream, err := c.GetObject(ctx, bucket, key, r.Header.Get("Range"), r.Header.Get("If-None-Match"))
+	method := http.MethodGet
+	rangeHeader := r.Header.Get("Range")
+	if r.Method == http.MethodHead {
+		method = http.MethodHead
+		rangeHeader = ""
+	} else if r.Header.Get("If-Range") != "" {
+		// Conservatively ignore Range when If-Range is supplied so a changed object
+		// cannot produce a corrupted partial resume.
+		rangeHeader = ""
+	}
+
+	stream, err := c.openObject(ctx, method, bucket, key, rangeHeader, r.Header.Get("If-None-Match"))
 	if err != nil {
 		if errors.Is(err, ErrObjectNotFound) {
 			http.Error(w, "Not Found", http.StatusNotFound)
@@ -648,14 +757,23 @@ func (c *Client) StreamPrivateProxy(ctx context.Context, w http.ResponseWriter, 
 	if r.Method == http.MethodHead || stream.StatusCode == http.StatusNotModified {
 		return nil
 	}
-	_, copyErr := io.Copy(w, stream.Body)
-	return copyErr
+	if _, copyErr := io.Copy(w, stream.Body); copyErr != nil {
+		return &StreamCopyError{Err: copyErr}
+	}
+	return nil
 }
 
 // ServePrivate adapts StreamPrivateProxy into a Laravel *web.Response.
+// Mid-stream copy failures after headers are committed abort the HTTP response via
+// http.ErrAbortHandler so clients do not observe a truncated transfer as complete.
 func (c *Client) ServePrivate(r *web.Request, key string, opts ProxyOptions) *web.Response {
 	return web.WrapHandler(http.HandlerFunc(func(w http.ResponseWriter, hr *http.Request) {
-		_ = c.StreamPrivateProxy(hr.Context(), w, hr, key, opts)
+		if err := c.StreamPrivateProxy(hr.Context(), w, hr, key, opts); err != nil {
+			var copyErr *StreamCopyError
+			if errors.As(err, &copyErr) {
+				panic(http.ErrAbortHandler)
+			}
+		}
 	}))(r)
 }
 
